@@ -35,6 +35,10 @@ type candState struct {
 	// shedUnlinked marks a drop by dropUnreachable: judged against the graph
 	// current at the time, which a later adjustment can replace.
 	shedUnlinked bool
+	// shedTidy marks a drop by shedCandidate after a failed closing tidy:
+	// blame order can shed innocents, so it is retried once the graph
+	// tidies (see reviveTidyShed).
+	shedTidy bool
 	// impliedBy marks a drop by dropImpliedSiblings: provisional, assuming
 	// the implying candidate survives. Not residualized, so the rescan
 	// re-raises the module as a defended candidate if its advisory persists
@@ -150,6 +154,9 @@ type loop struct {
 	// dropImpliedSiblings): never implied-dropped again, so a shortfall the
 	// drop did not explain falls through to stepDown instead of cycling.
 	noImply map[string]bool
+	// tidyRevived holds modules already retried after a tidy shed (see
+	// reviveTidyShed): one trial per module per run.
+	tidyRevived map[string]bool
 }
 
 // raise is a rescan finding that requires moving a module further forward;

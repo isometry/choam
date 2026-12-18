@@ -83,10 +83,13 @@ func (l *loop) apply(ctx context.Context) error {
 			}
 		}
 		switch {
-		case fail == nil, fail.step == stepVerify:
+		case fail == nil:
+			return l.reviveTidyShed(ctx)
+		case fail.step == stepVerify:
 			// A verification failure leaves the tidied result on disk: the
 			// sustain checks (dropUnsustained) shed the rejected entry
-			// exactly as they do for gobump's identical verification.
+			// exactly as they do for gobump's identical verification. No
+			// revival here: a trial would overwrite that state.
 			return nil
 		case fail.step == stepSetup:
 			return fail.err
@@ -318,6 +321,7 @@ func (l *loop) shedCandidate(err error, eligible func(*candState) bool) bool {
 	}
 
 	l.drop(victim, fmt.Sprintf("removed to restore resolvability: %v", err))
+	victim.shedTidy = true
 	if victim.FromCVE {
 		victim.residualized = true
 		l.persistentResiduals = append(l.persistentResiduals, Residual{
@@ -328,6 +332,56 @@ func (l *loop) shedCandidate(err error, eligible func(*candState) bool) bool {
 		})
 	}
 	return true
+}
+
+// reviveTidyShed retries, once the active set tidies, each candidate a
+// failed tidy shed (see shedCandidate), one at a time in candidate order:
+// blame order sheds innocents whenever the failure names no culprit, so a
+// candidate whose single-shot apply on top of the survivors is clean is
+// kept, its drop record and residual withdrawn; any other failure re-drops
+// it as before. Each module is tried once per run, which bounds the work
+// across the loop's many applies. Leaves the checkout at the final set.
+func (l *loop) reviveTidyShed(ctx context.Context) error {
+	if l.tidyRevived == nil {
+		l.tidyRevived = make(map[string]bool)
+	}
+	settled := true
+	for _, c := range l.cands {
+		if !c.isDropped() || !c.shedTidy || l.tidyRevived[c.Module] || l.byModule[c.Module] != c {
+			continue
+		}
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		l.tidyRevived[c.Module] = true
+		reason := c.dropReason
+		c.dropReason = ""
+		fail := l.engine.apply(ctx, l.inApplyOrder(l.activeCandidates()))
+		if fail != nil {
+			c.dropReason, settled = reason, false
+			if ierr := l.recordInfra(fail.err); ierr != nil {
+				return ierr
+			}
+			continue
+		}
+		settled = true
+		l.dropped = slices.DeleteFunc(l.dropped, func(d DroppedCandidate) bool {
+			return d.Module == c.Module && d.Reason == reason
+		})
+		l.persistentResiduals = slices.DeleteFunc(l.persistentResiduals, func(r Residual) bool {
+			return r.Module == c.Module && strings.HasPrefix(r.Reason, "fix breaks module graph: ")
+		})
+		c.shedTidy, c.residualized = false, false
+		logging.From(ctx).Info("tidy-shed candidate revived", "modroot", l.req.Modroot,
+			"module", c.Module, "version", c.Version)
+	}
+	if settled {
+		return nil
+	}
+	if err := l.applyExact(ctx, l.inApplyOrder(l.activeCandidates())); err != nil {
+		return fmt.Errorf("re-applying after tidy-shed revival: %w", err)
+	}
+	return nil
 }
 
 // getSatisfied reports whether the current go.mod already requires the

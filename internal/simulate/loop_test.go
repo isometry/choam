@@ -1365,22 +1365,82 @@ func TestRunLoop_TidyFailureDropsImpliedFloorFirst(t *testing.T) {
 
 func TestRunLoop_TidyFailureUnimpliedFloorShedsAsBefore(t *testing.T) {
 	// The pin's go.mod does not imply the floor: the old ladder runs and
-	// sheds the named pin; the floor (still breaking tidy) follows. Both stay
-	// residual: neither module resolves at its fix in the final graph.
+	// sheds the named pin; the floor (still breaking tidy) follows. The pin
+	// alone tidies, so its revival trial keeps it; the floor stays residual.
 	const pin, sys = "example.com/pin", "golang.org/x/sys"
 	result := impliedFloorTidyFixture(t, nil)
 
-	assert.Empty(t, result.FinalDeps)
-	for _, d := range result.Dropped {
-		assert.False(t, d.Redundant, d.Module)
-		assert.Contains(t, d.Reason, "removed to restore resolvability", d.Module)
+	assert.Equal(t, []string{pin + "@v1.5.0"}, result.FinalDeps)
+	require.Len(t, result.Dropped, 1)
+	assert.Equal(t, sys, result.Dropped[0].Module)
+	assert.False(t, result.Dropped[0].Redundant)
+	assert.Contains(t, result.Dropped[0].Reason, "removed to restore resolvability")
+	assert.Equal(t, []string{sys}, residualModules(result))
+	assert.Equal(t, []string{"GO-SYS-1"}, result.RemainingVulnIDs)
+}
+
+// tidyShedFixture seeds three CVE pins and fails the closing tidy whenever
+// breaks(applied) holds, with an error naming none of them (blame falls back
+// to the last candidate).
+func tidyShedFixture(t *testing.T, breaks func(applied map[string]string) bool) *ModrootResult {
+	t.Helper()
+	const a, b, c = "example.com/a", "example.com/b", "example.com/c"
+	tc := &fakeToolchain{base: map[string]string{a: "v1.0.0", b: "v1.0.0", c: "v1.0.0"}}
+	tc.tidyErr = func(applied map[string]string) error {
+		if breaks(applied) {
+			return errors.New("go: example.com/test imports example.com/unrelated: missing go.sum entry")
+		}
+		return nil
 	}
-	var residuals []string
+	sc := &fakeScanner{advisories: []fakeAdvisory{
+		{module: a, id: "GO-A-1", fixed: "v1.1.0"},
+		{module: b, id: "GO-B-1", fixed: "v1.1.0"},
+		{module: c, id: "GO-C-1", fixed: "v1.1.0"},
+	}}
+	result, err := RunLoop(t.Context(), tc, sc, newTestModuleDir(t), ModrootRequest{
+		Modroot: ".",
+		Seeds: []Candidate{
+			{Module: c, Version: "v1.1.0", FromCVE: true, VulnIDs: []string{"GO-C-1"}},
+			{Module: a, Version: "v1.1.0", FromCVE: true, VulnIDs: []string{"GO-A-1"}},
+			{Module: b, Version: "v1.1.0", FromCVE: true, VulnIDs: []string{"GO-B-1"}},
+		},
+		Baseline: map[string]string{a: "v1.0.0", b: "v1.0.0", c: "v1.0.0"},
+	}, Options{})
+	require.NoError(t, err)
+	assert.True(t, result.Converged)
+	return result
+}
+
+func residualModules(result *ModrootResult) []string {
+	var modules []string
 	for _, r := range result.Residuals {
-		residuals = append(residuals, r.Module+"@"+r.FixedVersion)
+		modules = append(modules, r.Module)
 	}
-	assert.ElementsMatch(t, []string{pin + "@v1.5.0", sys + "@v0.45.0"}, residuals)
-	assert.Equal(t, []string{"GO-PIN-1", "GO-SYS-1"}, result.RemainingVulnIDs)
+	return modules
+}
+
+func TestRunLoop_TidyShedInnocentsRevived(t *testing.T) {
+	// Only c breaks tidy, but blame order sheds b and a first: once the
+	// graph tidies they are retried and kept; c stays shed.
+	result := tidyShedFixture(t, func(applied map[string]string) bool { return applied["example.com/c"] != "" })
+
+	assert.ElementsMatch(t, []string{"example.com/a@v1.1.0", "example.com/b@v1.1.0"}, result.FinalDeps)
+	assert.Equal(t, []string{"example.com/c"}, residualModules(result))
+	assert.Contains(t, result.Residuals[0].Reason, "fix breaks module graph")
+	require.Len(t, result.Dropped, 1)
+	assert.Equal(t, "example.com/c", result.Dropped[0].Module)
+}
+
+func TestRunLoop_TidyShedPairKeepsEarlierDeterministically(t *testing.T) {
+	// a and b break tidy only together: b (last) is shed, a's survival
+	// holds, and b's revival trial fails, on every run.
+	for range 2 {
+		result := tidyShedFixture(t, func(applied map[string]string) bool {
+			return applied["example.com/a"] != "" && applied["example.com/b"] != ""
+		})
+		assert.ElementsMatch(t, []string{"example.com/a@v1.1.0", "example.com/c@v1.1.0"}, result.FinalDeps)
+		assert.Equal(t, []string{"example.com/b"}, residualModules(result))
+	}
 }
 
 func TestBuildResult_DropsPersistentResidualsFixedInFinalGraph(t *testing.T) {
